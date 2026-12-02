@@ -19,7 +19,7 @@ use crate::display::render::{
     render_name_popup, render_stage_popup, render_state, render_status_bar, render_status_popup,
     render_tags_popup, render_task_info, render_tasks, render_urgency_popup,
 };
-use crate::display::sync_status::SyncHandle;
+use crate::display::sync_status::{SyncHandle, SyncState};
 use crate::display::text::TextInfo;
 use crate::display::theme::Theme;
 
@@ -37,13 +37,28 @@ pub fn run_tui(
     let mut app = App::new(memory, conn, dir, config, theme, view)?;
     app.run()?;
 
+    // Restore the terminal *before* the final sync, not after. The sync can
+    // wait up to EXIT_SYNC_GRACE, and against a homeserver that is asleep it
+    // uses all of it - a host that is off does not refuse a connection, it just
+    // never answers. Waiting while still in the alternate screen leaves the
+    // last frame on display, frozen and unexplained, which reads as a hang.
     restore_terminal()?;
+    app.sync_on_exit();
 
     Ok(())
 }
 
 /// How long the UI waits for input before servicing the sync worker.
 const TICK: Duration = Duration::from_millis(250);
+
+/// Upper bound on how long quitting will wait for a final sync.
+const EXIT_SYNC_GRACE: Duration = Duration::from_secs(3);
+
+/// How long a final sync may run before it is worth telling the user about.
+///
+/// A reachable relay finishes in well under this, so the common case exits
+/// silently instead of flashing a message nobody can read.
+const EXIT_SYNC_ANNOUNCE_AFTER: Duration = Duration::from_millis(300);
 
 #[derive(Default, PartialEq, Eq, Debug, Clone, ValueEnum, Copy)]
 pub enum LayoutView {
@@ -324,6 +339,50 @@ impl App {
             .map_err(std::io::Error::other)?;
         self.saved_config = Some(serialized);
         Ok(())
+    }
+
+    /// Sync on the way out, then wait briefly for it to land.
+    ///
+    /// Bounded on purpose: quitting must never hang because the homeserver is
+    /// asleep. If the round does not finish in time it is dropped - the changes
+    /// are already durable locally and go out on the next run.
+    fn sync_on_exit(&mut self) {
+        if !self.config.sync.on_exit {
+            return;
+        }
+        let Some(sync) = self.sync.as_mut() else {
+            return;
+        };
+
+        sync.request();
+
+        let started = std::time::Instant::now();
+        let mut announced = false;
+        while started.elapsed() < EXIT_SYNC_GRACE {
+            sync.poll();
+            if sync.state != SyncState::Syncing {
+                break;
+            }
+            if !announced && started.elapsed() >= EXIT_SYNC_ANNOUNCE_AFTER {
+                // Only once it is slow enough to notice. The terminal is back
+                // by now, so this lands in the shell rather than over the TUI.
+                eprint!("Syncing before exit... ");
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+                announced = true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        if announced {
+            match &sync.state {
+                SyncState::Syncing => {
+                    eprintln!("still running, left for next time (changes are saved locally)")
+                }
+                SyncState::Offline => eprintln!("offline, changes kept locally"),
+                SyncState::Failed(why) => eprintln!("failed: {why}"),
+                _ => eprintln!("done"),
+            }
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Result<()> {

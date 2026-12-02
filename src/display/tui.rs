@@ -8,6 +8,7 @@ use ratatui::{
     widgets::ScrollbarState,
 };
 use rusqlite::Connection;
+use std::time::Duration;
 
 use crate::backend::config::{Config, ConfigDir};
 use crate::backend::database::{delete_task_in_db, get_all_db_contents};
@@ -18,6 +19,7 @@ use crate::display::render::{
     render_name_popup, render_stage_popup, render_state, render_status_bar, render_status_popup,
     render_tags_popup, render_task_info, render_tasks, render_urgency_popup,
 };
+use crate::display::sync_status::SyncHandle;
 use crate::display::text::TextInfo;
 use crate::display::theme::Theme;
 
@@ -39,6 +41,9 @@ pub fn run_tui(
 
     Ok(())
 }
+
+/// How long the UI waits for input before servicing the sync worker.
+const TICK: Duration = Duration::from_millis(250);
 
 #[derive(Default, PartialEq, Eq, Debug, Clone, ValueEnum, Copy)]
 pub enum LayoutView {
@@ -124,6 +129,13 @@ pub struct App {
     // Show help
     pub show_help: bool,
     pub config_dirty: bool,
+    // Background sync, None when sync is disabled or in-memory
+    pub sync: Option<SyncHandle>,
+    // Serialization of the config as last written to disk. The poll loop
+    // ticks continuously, so saving "on change of some field" would rewrite
+    // the file several times a second; instead the serialized form is
+    // compared and only written when it actually differs.
+    pub saved_config: Option<String>,
 }
 
 impl App {
@@ -136,6 +148,14 @@ impl App {
         view: Option<LayoutView>,
     ) -> Result<Self> {
         let tasklist = TaskList::new();
+
+        // In-memory runs have no file for a second connection to open, and
+        // nothing worth syncing anyway.
+        let sync = if memory {
+            None
+        } else {
+            SyncHandle::spawn(config.db_path.clone(), &config.sync, dir.clone())
+        };
 
         let layout_view = view.unwrap_or_default();
 
@@ -166,6 +186,8 @@ impl App {
             quick_action: false,
             show_help: false,
             config_dirty: false,
+            sync,
+            saved_config: None,
         })
     }
 
@@ -174,23 +196,65 @@ impl App {
             Ok(()) => {}
             Err(e) => panic!("Got an error dealing with update_tasklist(): {e:?}"),
         }
+
+        if self.config.sync.on_start
+            && let Some(sync) = self.sync.as_mut()
+        {
+            sync.request();
+        }
+
         ratatui::run(|terminal| {
             while !self.should_exit {
                 terminal.draw(|f| ui(f, &mut *self))?;
-                if let Event::Key(key) = event::read()? {
+
+                // Poll rather than block, so a sync finishing in the background
+                // repaints the indicator and reloads the list without the user
+                // having to press a key first.
+                if event::poll(TICK)?
+                    && let Event::Key(key) = event::read()?
+                {
                     match self.handle_key(key) {
                         Ok(()) => {}
                         Err(e) => panic!("Got an error handling key: {key:?} - {e:?}"),
                     }
-                };
-            }
-            if self.config_dirty && !self.memory {
-                self.config
-                    .save(&self.config_dir)
-                    .map_err(std::io::Error::other)?;
+                }
+
+                if self.sync.is_some() {
+                    let reload = {
+                        let sync = self.sync.as_mut().unwrap();
+                        sync.tick();
+                        sync.poll()
+                    };
+                    if reload && let Err(e) = self.update_tasklist() {
+                        panic!("Got an error reloading tasks after a sync: {e:?}");
+                    }
+                }
+
+                self.save_config_if_changed()?;
             }
             Ok(())
         })
+    }
+
+    /// Write `config.json` only when its serialized content differs from the
+    /// last thing written. The poll loop ticks continuously, so an
+    /// unconditional save would rewrite the file several times a second;
+    /// this keeps idle writes at zero while still persisting every real
+    /// change exactly once. In-memory runs never save (there is no file to
+    /// keep).
+    fn save_config_if_changed(&mut self) -> std::io::Result<()> {
+        if self.memory {
+            return Ok(());
+        }
+        let serialized = serde_json::to_string(&self.config).map_err(std::io::Error::other)?;
+        if self.saved_config.as_deref() == Some(serialized.as_str()) {
+            return Ok(());
+        }
+        self.config
+            .save(&self.config_dir)
+            .map_err(std::io::Error::other)?;
+        self.saved_config = Some(serialized);
+        Ok(())
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -647,5 +711,70 @@ mod common {
             eyre_hook(error)
         }))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::database::get_db;
+    use tempfile::tempdir;
+
+    #[test]
+    fn idle_ticks_write_no_config_and_a_change_writes_once() {
+        // The poll loop calls save_config_if_changed every 250 ms tick. An
+        // idle loop must produce zero writes; one real change must produce
+        // exactly one write, and the ticks after it must again write nothing.
+        let tmp = tempdir().unwrap();
+        let dir = ConfigDir::new(tmp.path().to_path_buf());
+        let config_path = dir.config_path();
+        let conn = get_db(false, &dir).unwrap();
+        let config = crate::backend::config::read_config(&dir).unwrap();
+        let theme = crate::display::theme::Theme::default();
+        let mut app = App::new(false, conn, dir, config, theme, None).unwrap();
+
+        // A settled baseline: whatever the first save wrote.
+        app.save_config_if_changed().unwrap();
+        let baseline = std::fs::read_to_string(&config_path).unwrap();
+        let mtime = |p: &std::path::Path| {
+            std::fs::metadata(p)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        };
+        let before = mtime(&config_path);
+
+        // Idle ticks: nothing changes, nothing is written.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        for _ in 0..3 {
+            app.save_config_if_changed().unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            baseline,
+            "idle ticks must not rewrite config.json"
+        );
+
+        // One real change: exactly one write.
+        app.config.urgency_sort_desc = !app.config.urgency_sort_desc;
+        app.save_config_if_changed().unwrap();
+        let after = mtime(&config_path);
+        assert_ne!(before, after, "a change must write the file");
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        assert_ne!(written, baseline);
+
+        // And the ticks after it settle back to zero writes.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        for _ in 0..3 {
+            app.save_config_if_changed().unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            written,
+            "post-change ticks must not rewrite config.json"
+        );
     }
 }

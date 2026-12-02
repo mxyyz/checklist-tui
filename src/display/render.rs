@@ -506,7 +506,19 @@ pub fn render_state(f: &mut Frame, app: &mut App, rectangle: Rect) {
             .border_type(BorderType::Rounded);
     }
 
-    let state_vec_lines = vec![
+    // The status-bar chip has room for "sync !" and nothing more, so the reason
+    // goes here - and at the top, because the State box is only a few lines
+    // tall and anything appended below "Sorts:" is clipped away unread.
+    let mut state_vec_lines: Vec<Line> = Vec::new();
+    if let Some(crate::display::sync_status::SyncState::Failed(why)) =
+        app.sync.as_ref().map(|s| &s.state)
+    {
+        state_vec_lines.push(Line::from("Sync error:".underlined().red()));
+        state_vec_lines.push(Line::from(why.clone().red()));
+        state_vec_lines.push(Line::from(""));
+    }
+
+    state_vec_lines.extend([
         Line::from("Filters:".underlined()),
         Line::from(vec![
             Span::styled("Status: ", Style::default()),
@@ -525,7 +537,7 @@ pub fn render_state(f: &mut Frame, app: &mut App, rectangle: Rect) {
             Span::styled("Urgency: ", Style::default()),
             urgency_sort_string,
         ]),
-    ];
+    ]);
 
     let state_text = Text::from(state_vec_lines);
     let state_paragraph = Paragraph::new(state_text)
@@ -893,7 +905,18 @@ pub fn render_task_info(f: &mut Frame, app: &mut App, rectangle: Rect) {
 
 /// Renders the `Status Bar` in the TUI
 pub fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
-    let chunks = Layout::horizontal([Constraint::Percentage(100), Constraint::Min(25)]).split(area);
+    // The sync chip only claims width when there is something to say, so a user
+    // who never enables sync sees exactly the status bar they had before.
+    let sync_label = app.sync.as_ref().map(|s| s.state.label());
+    let chunks = match &sync_label {
+        Some(label) => Layout::horizontal([
+            Constraint::Percentage(100),
+            Constraint::Min(25),
+            Constraint::Min(label.chars().count() as u16 + 2),
+        ])
+        .split(area),
+        None => Layout::horizontal([Constraint::Percentage(100), Constraint::Min(25)]).split(area),
+    };
 
     let help_blurb = if app.show_help {
         Paragraph::new(Text::from(vec![Line::from(vec![
@@ -924,6 +947,20 @@ pub fn render_status_bar(f: &mut Frame, app: &mut App, area: Rect) {
 
     f.render_widget(help_contents, chunks[0]);
     f.render_widget(layout_contents, chunks[1]);
+
+    if let Some(label) = sync_label {
+        use crate::display::sync_status::SyncState;
+        let styled = match app.sync.as_ref().map(|s| &s.state) {
+            Some(SyncState::Failed(_)) => label.red(),
+            Some(SyncState::Offline) => label.dark_gray(),
+            Some(SyncState::Syncing) => label.yellow(),
+            _ => label.green(),
+        };
+        let sync_contents = Paragraph::new(Text::from(vec![Line::from(vec![styled])]))
+            .block(Block::new().bg(app.theme.theme_colors.status_bar))
+            .alignment(Alignment::Right);
+        f.render_widget(sync_contents, chunks[2]);
+    }
 }
 
 /// Renders the pop-up when deleting a `Task`

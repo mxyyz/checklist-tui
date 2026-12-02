@@ -11,6 +11,7 @@ use backend::config::{Config, ConfigDir, expand_tilde, read_config, set_new_path
 use backend::database::{create_sqlite_db, get_db};
 use backend::import::import;
 use backend::migrate::run_migrate_command;
+use backend::sync;
 use backend::wipe::wipe_tasks;
 
 use display::theme::{Theme, create_empty_theme_toml, migrate_theme, read_theme};
@@ -124,6 +125,24 @@ enum Commands {
         #[arg(short, long)]
         yes: bool,
     },
+
+    /// Multi-device sync
+    Sync {
+        #[command(subcommand)]
+        action: Option<SyncAction>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SyncAction {
+    /// Download and verify the cloudsync extension
+    Install,
+
+    /// Show sync configuration and state without contacting the relay
+    Status,
+
+    /// Sync with the relay now
+    Now,
 }
 
 fn main() -> Result<()> {
@@ -228,6 +247,19 @@ fn main() -> Result<()> {
             yes,
         }) => {
             run_migrate_command(&dir, cli.memory, to, prior, latest, yes)?;
+        }
+
+        Some(Commands::Sync { action }) => {
+            let config = read_config(&dir).map_err(|e| {
+                anyhow::anyhow!(
+                    "Could not read the config; run `checklist init` before setting up sync: {e}"
+                )
+            })?;
+            match action.unwrap_or(SyncAction::Status) {
+                SyncAction::Install => sync::install(&config.sync, &dir)?,
+                SyncAction::Status => sync::status(&config.db_path, &config.sync, &dir)?,
+                SyncAction::Now => sync::sync_once(&config.db_path, &config.sync, &dir)?,
+            }
         }
 
         None => {

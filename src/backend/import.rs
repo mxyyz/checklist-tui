@@ -11,8 +11,8 @@ use crate::backend::{
 };
 
 pub fn import(database: PathBuf, memory: bool, config_directory: &ConfigDir) -> Result<Connection> {
-    let (mut dest_conn, dest_path) = if memory {
-        (make_memory_connection()?, None)
+    let (mut dest_conn, dest_path, sync_cfg) = if memory {
+        (make_memory_connection()?, None, None)
     } else {
         let config = match read_config(config_directory) {
             Ok(config) => config,
@@ -22,14 +22,25 @@ pub fn import(database: PathBuf, memory: bool, config_directory: &ConfigDir) -> 
                 read_config(config_directory)?
             }
         };
+        let sync = config.sync.clone();
         let conn = make_connection(&config.db_path)?;
-        (conn, Some(config.db_path))
+        (conn, Some(config.db_path), Some(sync))
     };
 
     // The destination may predate the migration system (version 0); bring it
     // current before writing, since add_to_db writes tags relationally. Back
     // up the destination file first — it can hold real user data.
     run_migrations(&mut dest_conn, dest_path.as_deref())?;
+
+    // A synced destination carries CRDT triggers that call into the
+    // extension, so the extension must be loaded (and the sync-shaped
+    // migration converged) before any write. `attach` is a no-op on a
+    // database with sync disabled and no extension installed — the plain
+    // import flow is unchanged. The memory path skips it: a memory database
+    // is never sync-shaped and has no config to opt in with.
+    if let (Some(db_path), Some(sync)) = (dest_path.as_deref(), sync_cfg.as_ref()) {
+        crate::backend::sync::attach(&dest_conn, db_path, sync, config_directory)?;
+    }
 
     import_database(database, &dest_conn)?;
     println!("Finished importing tasks to current database.");
@@ -40,6 +51,9 @@ fn import_database(database_path: PathBuf, dest_conn: &Connection) -> Result<()>
     // read in tasks from database to be imported
     // then add them to current database
 
+    // The source may be any checklist database, including one written by an
+    // older build, so it is opened as-is and never migrated - importing must
+    // not rewrite a file the user only pointed at.
     let new_db_conn = make_connection(&database_path)?;
 
     let new_db_tasks = get_all_db_contents(&new_db_conn)?;

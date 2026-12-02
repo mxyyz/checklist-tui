@@ -85,12 +85,101 @@ impl ConfigDir {
     }
 }
 
+/// Multi-device sync settings.
+///
+/// Every field carries a default so a `config.json` written before sync existed
+/// still parses, and so does one written by a newer build with more knobs.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct SyncConfig {
+    /// Off unless explicitly turned on. Nothing about sync runs, loads or
+    /// dials out while this is false.
+    pub enabled: bool,
+    /// Base URL of the relay, e.g. `https://checklist-sync.homelab.internal`.
+    pub endpoint: String,
+    /// File holding the bearer token. A path, never the token itself, so the
+    /// config file stays safe to read and copy around.
+    pub token_path: Option<PathBuf>,
+    /// Where the cloudsync extension lives. `None` means the config directory.
+    pub extension_path: Option<PathBuf>,
+    /// PEM bundle to trust instead of the system store. Only needed on a device
+    /// that has not installed the homelab CA root.
+    pub ca_path: Option<PathBuf>,
+    pub on_start: bool,
+    pub on_exit: bool,
+    /// Periodic sync while the TUI is open. `0` disables it.
+    pub interval_secs: u64,
+    pub timeout_secs: u64,
+    /// Sync the display filter and sort order between devices via the synced
+    /// `preferences` table. Off by default.
+    pub settings: bool,
+    /// Sync the theme definition between devices via the synced `preferences`
+    /// table. Off by default.
+    pub theme: bool,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            token_path: None,
+            extension_path: None,
+            ca_path: None,
+            on_start: true,
+            on_exit: true,
+            interval_secs: 0,
+            timeout_secs: 15,
+            settings: false,
+            theme: false,
+        }
+    }
+}
+
+impl SyncConfig {
+    /// Resolve the extension path, defaulting to the config directory.
+    pub fn extension_path(&self, dir: &ConfigDir) -> PathBuf {
+        match &self.extension_path {
+            Some(path) => expand_tilde_str(path),
+            None => dir.path().join(checklist_sync::install::EXTENSION_FILENAME),
+        }
+    }
+
+    /// Resolve the token file path, defaulting to the config directory.
+    pub fn token_path(&self, dir: &ConfigDir) -> PathBuf {
+        match &self.token_path {
+            Some(path) => expand_tilde_str(path),
+            None => dir.path().join("sync-token"),
+        }
+    }
+
+    /// Resolve the CA bundle path, if set.
+    pub fn ca_path(&self) -> Option<PathBuf> {
+        self.ca_path.as_deref().map(expand_tilde_str)
+    }
+}
+
+/// Expand a leading `~` in a stored path. Hand-typed paths in `config.json`
+/// naturally use `~/...`, and nothing in Rust expands it for us.
+fn expand_tilde_str(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    let Some(rest) = s.strip_prefix('~') else {
+        return path.to_path_buf();
+    };
+    match BaseDirs::new() {
+        Some(base) => base.home_dir().join(rest.trim_start_matches('/')),
+        None => path.to_path_buf(),
+    }
+}
+
 /// Struct to hold information for the program between sessions
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Config {
     pub db_path: PathBuf,
     pub display_filter: Display,
     pub urgency_sort_desc: bool,
+    #[serde(default)]
+    pub sync: SyncConfig,
 }
 
 impl Config {
@@ -103,6 +192,7 @@ impl Config {
             db_path,
             display_filter,
             urgency_sort_desc,
+            sync: SyncConfig::default(),
         }
     }
 

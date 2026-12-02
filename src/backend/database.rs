@@ -53,7 +53,8 @@ fn enable_foreign_keys(conn: &mut Connection) -> Result<()> {
 
 /// Returns a `Result<Connection>` given a `&Pathbuf` to a SQLite database.
 ///
-/// This is a plain open: it does not migrate.
+/// This is a plain open: it does not migrate. Use [`open_app_db`] for a
+/// database this program owns.
 pub fn make_connection(path: &PathBuf) -> Result<Connection> {
     let mut conn = Connection::open(path)
         .with_context(|| format!("Failed connect to the database at {path:?}"))?;
@@ -72,6 +73,17 @@ pub fn create_sqlite_db_at(db_path: PathBuf) -> Result<()> {
     init_schema(&conn)?;
     // `conn` is dropped here, closing the database.
     Ok(())
+}
+
+/// Open a database this program owns, running origin's migration chain.
+///
+/// The sync-shaped migration is deliberately NOT run here: it lives in
+/// `checklist-sync`, runs only when sync is enabled (see `sync::attach`),
+/// and never touches a database that has not opted in.
+pub fn open_app_db(path: &PathBuf) -> Result<Connection> {
+    let mut conn = make_connection(path)?;
+    crate::backend::migrate::run_migrations(&mut conn, Some(path))?;
+    Ok(conn)
 }
 
 /// Creates a SQLite database in `dir` (at the default `checklist.sqlite`
@@ -129,6 +141,11 @@ pub fn get_db(memory: bool, dir: &ConfigDir) -> Result<Connection> {
         } else {
             crate::backend::migrate::run_migrations(&mut conn, Some(&config.db_path))?;
         }
+        // Attach sync machinery when the user has opted in. This loads the
+        // CRDT extension when present, snapshots the file when the sync
+        // migration will rewrite rows, and runs the opt-in sync-shaped
+        // migration; a database with sync disabled is untouched.
+        crate::backend::sync::attach(&conn, &config.db_path, &config.sync, dir)?;
         Ok(conn)
     }
 }

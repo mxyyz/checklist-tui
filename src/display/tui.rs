@@ -197,6 +197,37 @@ impl App {
             Err(e) => panic!("Got an error dealing with update_tasklist(): {e:?}"),
         }
 
+        // Settings/theme sync: adopt whatever this device has already merged
+        // (keys written by other devices), then publish this device's local
+        // truth. Publishing after adopting means a fresh device's theme only
+        // becomes the merged truth once, on its first run - after that the
+        // fingerprint mechanism keeps local edits winning over stale rows.
+        if !self.memory && self.config.sync.enabled {
+            // Adopt whatever other devices merged (remote changes only; the
+            // recorded fingerprint keeps our own last value from being
+            // re-applied). Persist an adopted theme so it survives the run.
+            match crate::backend::prefs::reconcile(&self.conn, &mut self.config, &mut self.theme) {
+                Ok(adopted) => {
+                    if adopted.theme
+                        && let Err(e) = self.theme.save(&self.config_dir)
+                    {
+                        eprintln!("checklist: could not save the synced theme: {e:#}");
+                    }
+                }
+                Err(e) => eprintln!("checklist: could not apply synced settings: {e:#}"),
+            }
+            // Whatever this run started with is the local truth: publish it,
+            // so a hand edit between runs wins over the stale row.
+            let theme_on = self.config.sync.theme;
+            if let Err(e) = crate::backend::prefs::publish_settings(&self.conn, &self.config) {
+                eprintln!("checklist: could not publish settings: {e:#}");
+            }
+            if let Err(e) = crate::backend::prefs::publish_theme(&self.conn, &self.theme, theme_on)
+            {
+                eprintln!("checklist: could not publish the theme: {e:#}");
+            }
+        }
+
         if self.config.sync.on_start
             && let Some(sync) = self.sync.as_mut()
         {
@@ -225,8 +256,33 @@ impl App {
                         sync.tick();
                         sync.poll()
                     };
-                    if reload && let Err(e) = self.update_tasklist() {
-                        panic!("Got an error reloading tasks after a sync: {e:?}");
+                    if reload {
+                        // Rows landed from another device: settings/theme keys
+                        // may have landed with them. Adopt before repainting,
+                        // so the next draw shows the merged preference. An
+                        // adopted theme is persisted to theme.toml right away
+                        // (it would otherwise be lost with the in-memory
+                        // copy); adopted settings flow into config.json via
+                        // the usual save-if-changed discipline below.
+                        match crate::backend::prefs::reconcile(
+                            &self.conn,
+                            &mut self.config,
+                            &mut self.theme,
+                        ) {
+                            Ok(adopted) => {
+                                if adopted.theme
+                                    && let Err(e) = self.theme.save(&self.config_dir)
+                                {
+                                    eprintln!("checklist: could not save the synced theme: {e:#}");
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("checklist: could not apply synced settings: {e:#}");
+                            }
+                        }
+                        if let Err(e) = self.update_tasklist() {
+                            panic!("Got an error reloading tasks after a sync: {e:?}");
+                        }
                     }
                 }
 
@@ -234,6 +290,19 @@ impl App {
             }
             Ok(())
         })
+    }
+
+    /// Publish a settings change (the `s`/`f` keys) to the synced
+    /// `preferences` table, when settings sync is on. The row is what other
+    /// devices adopt; the fingerprint keeps the next reconcile from
+    /// clobbering this device's own change with the stale row.
+    fn publish_settings_change(&mut self) {
+        if self.memory || !self.config.sync.enabled {
+            return;
+        }
+        if let Err(e) = crate::backend::prefs::publish_settings(&self.conn, &self.config) {
+            eprintln!("checklist: could not publish the settings change: {e:#}");
+        }
     }
 
     /// Write `config.json` only when its serialized content differs from the
@@ -400,11 +469,13 @@ impl App {
                     self.config.urgency_sort_desc = !self.config.urgency_sort_desc;
                     self.update_tasklist()?;
                     self.config_dirty = true;
+                    self.publish_settings_change();
                 }
                 KeyCode::Char('f') => {
                     self.config.display_filter.next();
                     self.update_tasklist()?;
                     self.config_dirty = true;
+                    self.publish_settings_change();
                 }
                 KeyCode::Left => self.select_none(),
                 KeyCode::Char('h') => self.show_help = !self.show_help,

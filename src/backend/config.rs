@@ -372,6 +372,41 @@ mod tests {
     }
 
     #[test]
+    fn a_pre_sync_config_parses_with_sync_disabled() {
+        // A config.json written before sync existed: no "sync" key at all.
+        // SyncConfig's serde defaults must parse it to a fully-disabled
+        // state — nothing dials out, nothing loads, on a machine that has
+        // never opted in.
+        let tmp = tempdir().expect("tempdir should be created");
+        let dir = ConfigDir::new(tmp.path().to_path_buf());
+        let db_path = dir.path().join("checklist.sqlite");
+        std::fs::write(
+            dir.config_path(),
+            format!(
+                "{{\"db_path\": {:?}, \"display_filter\": \"All\", \"urgency_sort_desc\": true}}",
+                db_path.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let config = read_config(&dir).expect("a pre-sync config must parse");
+        assert_eq!(config.db_path, db_path);
+        assert!(!config.sync.enabled, "sync must default to disabled");
+        assert!(config.sync.endpoint.is_empty());
+        assert!(config.sync.token_path.is_none());
+        assert!(config.sync.extension_path.is_none());
+        assert!(!config.sync.settings && !config.sync.theme);
+
+        // And a config written by this build parses back identically,
+        // including the sync block (round-trip stability for hand-edits).
+        config.save(&dir).unwrap();
+        let reread = read_config(&dir).unwrap();
+        assert_eq!(reread.sync.enabled, config.sync.enabled);
+        assert_eq!(reread.sync.on_start, config.sync.on_start);
+        assert_eq!(reread.sync.timeout_secs, config.sync.timeout_secs);
+    }
+
+    #[test]
     fn expand_tilde_passthrough() {
         assert_eq!(
             expand_tilde("/etc/passwd").unwrap(),

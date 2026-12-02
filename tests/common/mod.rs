@@ -122,8 +122,45 @@ pub fn read_tasks(db_path: impl AsRef<Path>) -> Vec<TaskSummary> {
 
     let mut tasks: Vec<TaskSummary> = stmt
         .query_map([], |row| {
+            // Task ids exist in two storage forms: older builds wrote a
+            // 16-byte blob (rusqlite's `uuid` feature), newer writes canonical
+            // hyphenated text so the CRDT can merge them. Accept both.
+            let id = match row.get_ref(0)? {
+                rusqlite::types::ValueRef::Text(bytes) => {
+                    uuid::Uuid::parse_str(std::str::from_utf8(bytes).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?)
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?
+                }
+                rusqlite::types::ValueRef::Blob(bytes) => {
+                    uuid::Uuid::from_slice(bytes).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Blob,
+                            Box::new(e),
+                        )
+                    })?
+                }
+                other => {
+                    return Err(rusqlite::Error::InvalidColumnType(
+                        0,
+                        "id".to_string(),
+                        other.data_type(),
+                    ));
+                }
+            };
             Ok((
-                row.get::<_, uuid::Uuid>(0)?,
+                id,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
@@ -135,9 +172,13 @@ pub fn read_tasks(db_path: impl AsRef<Path>) -> Vec<TaskSummary> {
             let (id, name, urgency, status, tags_raw) = row.expect("failed to read task row");
 
             let mut tags: Vec<String> = if !has_legacy_tags_column {
-                conn.prepare("SELECT tag FROM tag WHERE task_id = ?1")
+                // Match both storage forms the task row might use.
+                let id_text = id.to_string();
+                conn.prepare("SELECT tag FROM tag WHERE task_id = ?1 OR task_id = ?2")
                     .expect("failed to prepare tag query")
-                    .query_map([&id], |row| row.get::<_, String>(0))
+                    .query_map(rusqlite::params![id, id_text], |row| {
+                        row.get::<_, String>(0)
+                    })
                     .expect("failed to query tags")
                     .collect::<std::result::Result<_, _>>()
                     .expect("failed to collect tags")

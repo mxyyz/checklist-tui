@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use anyhow::{Context, Result, bail};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, Row, params};
+use uuid::Uuid;
 
 use crate::backend::config::{Config, ConfigDir, read_config};
-use crate::backend::task::{Task, TaskList};
+use crate::backend::task::{Status, Task, TaskList, Urgency};
 
 /// Returns a `Result<Connection>` to an in-memory SQLite db
 pub fn make_memory_connection() -> Result<Connection> {
@@ -49,7 +51,9 @@ fn enable_foreign_keys(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Returns a `Result<Connection>` given a `&Pathbuf` to a SQLite database
+/// Returns a `Result<Connection>` given a `&Pathbuf` to a SQLite database.
+///
+/// This is a plain open: it does not migrate.
 pub fn make_connection(path: &PathBuf) -> Result<Connection> {
     let mut conn = Connection::open(path)
         .with_context(|| format!("Failed connect to the database at {path:?}"))?;
@@ -156,33 +160,59 @@ fn ensure_baseline_schema(conn: &Connection) -> Result<bool> {
 
 /// Writes a task's tags into the `tag` table, replacing any existing rows for
 /// that task. An empty/`None` set clears the task's tags.
+///
+/// Task ids exist in two storage forms: older builds stored a 16-byte blob
+/// (rusqlite's `uuid` feature), newer writes store canonical hyphenated text
+/// so the CRDT can merge them. Tag rows must use the same form as their task
+/// row or the foreign key rejects the insert, so the form is read from the
+/// task row itself and both forms are cleared on replace.
 fn write_task_tags(
     conn: &Connection,
     task_id: &uuid::Uuid,
     tags: &Option<HashSet<String>>,
 ) -> Result<()> {
-    conn.execute("DELETE FROM tag WHERE task_id = ?1", params![task_id])
-        .context("Failed to clear existing tags for the task")?;
+    let id_text = task_id.to_string();
+    conn.execute(
+        "DELETE FROM tag WHERE task_id = ?1 OR task_id = ?2",
+        params![task_id, id_text],
+    )
+    .context("Failed to clear existing tags for the task")?;
     if let Some(tags) = tags {
-        for tag in tags {
-            conn.execute(
-                "INSERT INTO tag (task_id, tag) VALUES (?1, ?2)",
-                params![task_id, tag],
+        // Match the storage form of the task row so the FK holds.
+        let form: String = conn
+            .query_row(
+                "SELECT typeof(id) FROM task WHERE id = ?1 OR id = ?2",
+                params![task_id, id_text],
+                |row| row.get(0),
             )
-            .context("Failed to insert a tag for the task")?;
+            .context("Failed to look up the task while writing tags")?;
+        for tag in tags {
+            let result = match form.as_str() {
+                "blob" => conn.execute(
+                    "INSERT INTO tag (task_id, tag) VALUES (?1, ?2)",
+                    params![task_id, tag],
+                ),
+                _ => conn.execute(
+                    "INSERT INTO tag (task_id, tag) VALUES (?1, ?2)",
+                    params![id_text, tag],
+                ),
+            };
+            result.context("Failed to insert a tag for the task")?;
         }
     }
     Ok(())
 }
 
 /// Reads a task's tags from the `tag` table. Returns `None` when the task has
-/// no tags.
+/// no tags. Accepts both task-id storage forms (see [`write_task_tags`]).
 fn get_task_tags(conn: &Connection, task_id: &uuid::Uuid) -> Result<Option<HashSet<String>>> {
     let mut stmt = conn
-        .prepare("SELECT tag FROM tag WHERE task_id = ?1")
+        .prepare("SELECT tag FROM tag WHERE task_id = ?1 OR task_id = ?2")
         .context("Failed to prepare the tag query for a task")?;
     let tags = stmt
-        .query_map(params![task_id], |row| row.get::<_, String>(0))
+        .query_map(params![task_id, task_id.to_string()], |row| {
+            row.get::<_, String>(0)
+        })
         .context("Failed to read tags for the task")?
         .collect::<std::result::Result<HashSet<_>, _>>()
         .context("Failed to collect tags for the task")?;
@@ -190,12 +220,22 @@ fn get_task_tags(conn: &Connection, task_id: &uuid::Uuid) -> Result<Option<HashS
 }
 
 /// Adds a `&Task` to a SQLite database based on the `&Connection` given.
+///
+/// The id is bound in the form the database's shape holds: sync-shaped
+/// databases store canonical hyphenated text (so the CRDT can merge ids),
+/// origin-shaped databases keep the 16-byte blobs origin has always written,
+/// byte-for-byte. [`read_task_id`] accepts both on the way back.
 pub fn add_to_db(conn: &Connection, task: &Task) -> Result<()> {
+    let id: Box<dyn rusqlite::ToSql> = if checklist_sync::migrate::task_is_sync_shaped(conn)? {
+        Box::new(task.get_id().to_string())
+    } else {
+        Box::new(task.get_id())
+    };
     conn.execute(
         "INSERT INTO task (id, name, description, latest, urgency, status, date_added, completed_on) 
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
-            &task.get_id(),
+            &*id,
             &task.name,
             &task.description,
             &task.latest,
@@ -213,9 +253,14 @@ pub fn add_to_db(conn: &Connection, task: &Task) -> Result<()> {
 }
 
 /// Updates a `&Task` in a SQLite database based on the `&Connecton` given.
+///
+/// The predicate matches both task-id storage forms (see
+/// [`delete_task_in_db`]): rows written by an older build hold a 16-byte
+/// blob and must still be updatable.
 pub fn update_task_in_db(conn: &Connection, task: &Task) -> Result<()> {
+    let id_text = task.get_id().to_string();
     conn.execute(
-        "UPDATE task SET name = ?1, description = ?2, latest = ?3, urgency = ?4, status = ?5, date_added = ?6, completed_on = ?7 WHERE id = ?8"
+        "UPDATE task SET name = ?1, description = ?2, latest = ?3, urgency = ?4, status = ?5, date_added = ?6, completed_on = ?7 WHERE id = ?8 OR id = ?9"
         ,params![
             &task.name,
             &task.description,
@@ -224,7 +269,8 @@ pub fn update_task_in_db(conn: &Connection, task: &Task) -> Result<()> {
             &task.status,
             &task.get_date_added(),
             &task.completed_on,
-            &task.get_id()
+            &task.get_id(),
+            id_text
         ]
             ).context("Failed to update values for the task")?;
 
@@ -236,10 +282,30 @@ pub fn update_task_in_db(conn: &Connection, task: &Task) -> Result<()> {
 
 /// Deletes a `&Task` in a SQLite database based on the `&Connecton` given.
 pub fn delete_task_in_db(conn: &Connection, task: &Task) -> Result<()> {
-    // The tag table's FK declares ON DELETE CASCADE, so its rows go with the
-    // task (connections enable PRAGMA foreign_keys).
-    conn.execute("DELETE FROM task WHERE id = ?1", params![&task.get_id()])
-        .context("Failed to delete task from the database")?;
+    // The predicates match both task-id storage forms: older builds wrote a
+    // 16-byte blob, newer writes canonical hyphenated text (see
+    // [`write_task_tags`]).
+    let id_text = task.get_id().to_string();
+
+    if checklist_sync::migrate::task_is_sync_shaped(conn)? {
+        // The sync-shaped tag table has no FK, so its rows do not cascade:
+        // they must go explicitly, or their tombstones would never reach the
+        // other devices and the tags would resurface on the next merge.
+        conn.execute(
+            "DELETE FROM tag WHERE task_id = ?1 OR task_id = ?2",
+            params![task.get_id(), id_text],
+        )
+        .context("Failed to delete the task's tags from the database")?;
+    }
+    // Origin's tag table declares ON DELETE CASCADE and connections enable
+    // PRAGMA foreign_keys, so on an origin-shaped database its rows go with
+    // the task automatically.
+
+    conn.execute(
+        "DELETE FROM task WHERE id = ?1 OR id = ?2",
+        params![&task.get_id(), id_text],
+    )
+    .context("Failed to delete task from the database")?;
     Ok(())
 }
 
@@ -257,6 +323,33 @@ fn has_legacy_tags_column(conn: &Connection) -> Result<bool> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("Failed to read the 'task' table schema")?;
     Ok(names.iter().any(|n| n == "tags"))
+}
+
+/// Read a task id, accepting both storage forms.
+///
+/// Post-migration databases store canonical hyphenated text. Databases written
+/// by an older build stored a 16-byte BLOB, because rusqlite's `uuid` feature
+/// maps `Uuid` to `Value::Blob` regardless of the column being declared TEXT.
+/// `import` can be pointed at such a file, so both are accepted on read.
+fn read_task_id(row: &Row, idx: usize) -> rusqlite::Result<Uuid> {
+    let conversion_failed = |e: Box<dyn std::error::Error + Send + Sync>| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, e)
+    };
+
+    match row.get_ref(idx)? {
+        ValueRef::Text(bytes) => {
+            let text = std::str::from_utf8(bytes).map_err(|e| conversion_failed(Box::new(e)))?;
+            Uuid::parse_str(text).map_err(|e| conversion_failed(Box::new(e)))
+        }
+        ValueRef::Blob(bytes) => {
+            Uuid::from_slice(bytes).map_err(|e| conversion_failed(Box::new(e)))
+        }
+        other => Err(rusqlite::Error::InvalidColumnType(
+            idx,
+            "id".to_string(),
+            other.data_type(),
+        )),
+    }
 }
 
 /// Returns a `Result<TaskList>` of all tasks in a SQLite database on the `&Connection` given.
@@ -305,12 +398,17 @@ pub fn get_all_db_contents(conn: &Connection) -> Result<TaskList> {
             let (date_added_idx, completed_idx) = if legacy_tags { (7, 8) } else { (6, 7) };
 
             Ok(Task::from_sql(
-                row.get(0)?,
+                read_task_id(row, 0)?,
                 row.get(1)?,
                 row.get(2)?,
                 row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
+                // urgency and status are read leniently. A CRDT merge can
+                // deliver a row where a column was never set by the peer that
+                // wrote it; before sync the app was the only writer and always
+                // filled both, so a NULL here used to be unreachable. Now it
+                // must not take down the TUI on startup.
+                row.get::<_, Option<Urgency>>(4)?.unwrap_or_default(),
+                row.get::<_, Option<Status>>(5)?.unwrap_or_default(),
                 tags_entry,
                 row.get(date_added_idx)?,
                 row.get(completed_idx)?,
@@ -345,6 +443,21 @@ pub fn get_all_db_contents(conn: &Connection) -> Result<TaskList> {
 /// If `hard` is true, this will also DROP the task table.
 pub fn remove_all_db_contents(conn: &Connection, hard: bool) -> Result<()> {
     if hard {
+        // Dropping a CRDT-tracked table destroys the sync state that every
+        // other device's history is anchored to, and the divergence would only
+        // show up later as rejected merges. A soft wipe is the supported way to
+        // clear a synced database - its tombstones propagate normally.
+        //
+        // The probe reads sqlite_master rather than asking the extension: a
+        // database that once enabled sync must be refused even when the
+        // extension file is missing (a `cloudsync_is_enabled` call would fail
+        // and the `unwrap_or(false)` would let the wipe through).
+        if checklist_sync::cloudsync::is_tracked_probe(conn)? {
+            bail!(
+                "refusing to drop the task table while sync is enabled.\n\
+                 Use `checklist wipe` without --hard, or disable sync first."
+            );
+        }
         // Drop every user table so the next launch rebuilds from baseline and
         // migrates forward. Sweeping sqlite_master (rather than naming
         // tables) keeps this correct automatically as the schema grows.
@@ -369,6 +482,12 @@ pub fn remove_all_db_contents(conn: &Connection, hard: bool) -> Result<()> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         println!("{} table(s) dropped successfully", tables.len());
     } else {
+        if checklist_sync::migrate::task_is_sync_shaped(conn)? {
+            // No FK cascade in the sync shape: wipe the tag rows explicitly
+            // too, so their tombstones propagate like the tasks'.
+            conn.execute("DELETE FROM tag", ())
+                .context("Failed to wipe all tags from the tag table")?;
+        }
         conn.execute("DELETE FROM task", ())
             .context("Failed to wipe all tasks from the task table")?;
         println!("Tasks from 'task' table deleted successfully");
@@ -425,6 +544,307 @@ mod tests {
             loaded.tasks[0].tags,
             Some(HashSet::from_iter(["setup".to_string()]))
         );
+    }
+
+    #[test]
+    fn sync_disabled_database_is_untouched_by_the_sync_layer() {
+        // A fresh database with sync disabled (the default) must go through
+        // origin's migration chain only: the objects origin creates,
+        // origin's user_version, and none of the sync crate's artifacts.
+        // Re-opening must change nothing.
+        let tmp = tempdir().unwrap();
+        let dir = ConfigDir::new(tmp.path().to_path_buf());
+        let conn = get_db(false, &dir).unwrap();
+
+        let snapshot = |conn: &Connection| -> Vec<String> {
+            let mut stmt = conn
+                .prepare("SELECT name, COALESCE(sql, type) FROM sqlite_master ORDER BY name")
+                .unwrap();
+            stmt.query_map([], |r| {
+                Ok(format!(
+                    "{}:{}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+        };
+
+        let before = snapshot(&conn);
+        drop(conn);
+
+        let conn = get_db(false, &dir).unwrap();
+        let after = snapshot(&conn);
+        assert_eq!(before, after, "re-opening must not change the schema");
+
+        // No sync artifacts: no state table, and no sync-shaped DEFAULTs
+        // leaking into tables that origin creates.
+        assert!(
+            !after.iter().any(|e| e.starts_with("checklist_sync_state")),
+            "checklist_sync_state must not appear without opt-in"
+        );
+        assert!(
+            !after.iter().any(|e| e.contains("DEFAULT")),
+            "sync-shaped DEFAULTs must not leak into a never-synced DB"
+        );
+
+        // user_version belongs to origin's chain, not the sync crate.
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            version as usize,
+            crate::backend::migrate::latest_schema_version(),
+            "origin's chain must own user_version"
+        );
+    }
+
+    #[test]
+    fn a_task_written_before_the_sync_shape_survives_migration() {
+        use crate::backend::task::Task;
+
+        let tmp = tempdir().unwrap();
+        let dir = ConfigDir::new(tmp.path().to_path_buf());
+        let db_path = dir.db_path();
+
+        // Phase 1 — an older build's data: origin's baseline schema (the
+        // ;-joined `tags` column), ids as 16-byte blobs.
+        let old = make_connection(&db_path).unwrap();
+        init_schema(&old).unwrap();
+        let old_id = uuid::Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap();
+        old.execute(
+            "INSERT INTO task (id, name, status, tags, date_added)
+             VALUES (?1, 'old', 'Open', 'a;b', '2026-08-01T10:00:00+02:00')",
+            params![old_id],
+        )
+        .unwrap();
+        let kind: String = old
+            .query_row("SELECT typeof(id) FROM task", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kind, "blob", "precondition: the old build wrote blobs");
+        drop(old);
+
+        // Phase 2 — the new build opens the same file. Origin's chain brings
+        // it to v1; the sync migration converges it to the sync shape (this
+        // is what `attach` does when the extension is present — the CRDT
+        // branch is a no-op without it, and the extension path itself is
+        // covered by the spike scripts).
+        let conn = get_db(false, &dir).unwrap();
+        checklist_sync::migrate::migrate(&conn).unwrap();
+
+        // Reads are lenient: the blob id is text now, the tags column is
+        // folded into the `tag` table.
+        let loaded = get_all_db_contents(&conn).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.tasks[0].get_id(), old_id);
+        assert_eq!(
+            loaded.tasks[0].tags,
+            Some(HashSet::from_iter(["a".to_string(), "b".to_string()]))
+        );
+        let stored: String = conn
+            .query_row("SELECT id FROM task", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, old_id.to_string());
+
+        // The update predicate finds the migrated row in either id form...
+        let mut updated = loaded.tasks[0].clone();
+        updated.name = "old-renamed".to_string();
+        updated.tags = Some(HashSet::from_iter([
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+        ]));
+        update_task_in_db(&conn, &updated).unwrap();
+
+        // ...and its tag rows stay anchored to the text id.
+        let reloaded = get_all_db_contents(&conn).unwrap();
+        assert_eq!(reloaded.tasks[0].name, "old-renamed");
+        assert_eq!(
+            reloaded.tasks[0].tags,
+            Some(HashSet::from_iter([
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string()
+            ]))
+        );
+
+        // Writes match the sync shape: text ids, and text task_ids in the
+        // tag table to match them.
+        let fresh = Task::new(
+            "fresh".to_string(),
+            None,
+            None,
+            Some(Urgency::Low),
+            Some(Status::Open),
+            Some(HashSet::from_iter(["x".to_string()])),
+        );
+        add_to_db(&conn, &fresh).unwrap();
+        let id_form: String = conn
+            .query_row(
+                "SELECT typeof(id) FROM task WHERE id = ?1",
+                [fresh.get_id().to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(id_form, "text");
+        let tag_form: String = conn
+            .query_row(
+                "SELECT typeof(task_id) FROM tag WHERE task_id = ?1",
+                [fresh.get_id().to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tag_form, "text");
+    }
+
+    /// A migrated, sync-shaped in-memory database: origin's baseline chain
+    /// followed by the sync migration (what `sync::attach` does on a
+    /// first-enable; the CRDT branch is a no-op without the extension).
+    fn sync_shaped_memory_db() -> Connection {
+        let mut conn = make_memory_connection().unwrap();
+        crate::backend::migrate::run_migrations(&mut conn, None).unwrap();
+        checklist_sync::migrate::migrate(&conn).unwrap();
+        assert!(checklist_sync::migrate::task_is_sync_shaped(&conn).unwrap());
+        conn
+    }
+
+    #[test]
+    fn deleting_a_tagged_task_in_the_sync_shape_removes_its_tags() {
+        use crate::backend::task::Task;
+
+        let conn = sync_shaped_memory_db();
+        let task = Task::new(
+            "tagged".to_string(),
+            None,
+            None,
+            Some(Urgency::Low),
+            Some(Status::Open),
+            Some(HashSet::from_iter(["a".to_string(), "b".to_string()])),
+        );
+        add_to_db(&conn, &task).unwrap();
+        let tags: i64 = conn
+            .query_row("SELECT count(*) FROM tag", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tags, 2);
+
+        delete_task_in_db(&conn, &task).unwrap();
+
+        let tasks: i64 = conn
+            .query_row("SELECT count(*) FROM task", [], |r| r.get(0))
+            .unwrap();
+        let tags: i64 = conn
+            .query_row("SELECT count(*) FROM tag", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tasks, 0);
+        assert_eq!(
+            tags, 0,
+            "tag rows must not outlive their task in the sync shape"
+        );
+    }
+
+    #[test]
+    fn a_soft_wipe_in_the_sync_shape_removes_all_tags() {
+        use crate::backend::task::Task;
+
+        let conn = sync_shaped_memory_db();
+        for name in ["one", "two"] {
+            let task = Task::new(
+                name.to_string(),
+                None,
+                None,
+                Some(Urgency::Low),
+                Some(Status::Open),
+                Some(HashSet::from_iter([format!("tag-{name}")])),
+            );
+            add_to_db(&conn, &task).unwrap();
+        }
+        let tags: i64 = conn
+            .query_row("SELECT count(*) FROM tag", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tags, 2);
+
+        remove_all_db_contents(&conn, false).unwrap();
+
+        let tasks: i64 = conn
+            .query_row("SELECT count(*) FROM task", [], |r| r.get(0))
+            .unwrap();
+        let tags: i64 = conn
+            .query_row("SELECT count(*) FROM tag", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tasks, 0);
+        assert_eq!(
+            tags, 0,
+            "a soft wipe must leave no orphaned tag rows in the sync shape"
+        );
+    }
+
+    #[test]
+    fn a_tracked_database_refuses_hard_wipe_even_without_the_extension() {
+        // A database that once enabled sync keeps cloudsync's bookkeeping
+        // tables even if the extension file is gone. `wipe --hard` must
+        // refuse it - the probe reads sqlite_master, not the extension - or
+        // it would destroy the sync state every other device anchors to.
+        let tmp = tempdir().unwrap();
+        let db_path = tmp.path().join("tracked.sqlite");
+
+        // Stand up the bookkeeping exactly as cloudsync 1.1.2 leaves it after
+        // cloudsync_init('task'): the config tables it always creates.
+        let mut conn = make_connection(&db_path).unwrap();
+        init_schema(&conn).unwrap();
+        crate::backend::migrate::run_migrations(&mut conn, Some(&db_path)).unwrap();
+        conn.execute(
+            "CREATE TABLE cloudsync_table_settings (
+                tbl_name TEXT NOT NULL,
+                col_name TEXT NOT NULL,
+                key      TEXT,
+                value    TEXT,
+                PRIMARY KEY (tbl_name, col_name, key)
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cloudsync_table_settings VALUES ('task', '*', 'algo', 'cls')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // No extension is loaded (none exists here at all). The wipe must
+        // refuse with the alternatives message, not fall through to wiping.
+        let conn = make_connection(&db_path).unwrap();
+        let err = remove_all_db_contents(&conn, true).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("refusing to drop the task table while sync is enabled"),
+            "expected the refusal message, got: {msg}"
+        );
+        assert!(
+            msg.contains("checklist wipe"),
+            "the message must point at the alternatives"
+        );
+        // And the data is untouched.
+        let tasks: i64 = conn
+            .query_row("SELECT count(*) FROM task", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tasks, 0, "the table itself must survive the refusal");
+
+        // A clean database still hard-wipes fine.
+        let clean_path = tmp.path().join("clean.sqlite");
+        let mut clean = make_connection(&clean_path).unwrap();
+        init_schema(&clean).unwrap();
+        crate::backend::migrate::run_migrations(&mut clean, Some(&clean_path)).unwrap();
+        remove_all_db_contents(&clean, true).unwrap();
+        let n: i64 = clean
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'task'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "a clean database must still hard-wipe");
     }
 
     #[test]
